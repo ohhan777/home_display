@@ -12,6 +12,11 @@ xset s noblank
 
 echo "DPMS and screen blanking disabled"
 
+# Allow pi user to control backlight brightness (keeps touch alive)
+sudo chmod 666 /sys/class/backlight/rpi_backlight/brightness
+sudo chmod 666 /sys/class/backlight/rpi_backlight/bl_power
+echo "Backlight control permissions set"
+
 # Start the home display application
 cd /home/pi/home_display
 python3 home_display.py
