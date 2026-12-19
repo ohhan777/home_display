@@ -14,7 +14,8 @@ load_dotenv('/home/pi/home_display/.env')
 logger = logging.getLogger('home_display.smartthings')
 
 DEVICE_LABEL = 'Motion Sensor'
-POLL_INTERVAL = int(os.getenv('SMARTTHINGS_POLL_INTERVAL', '5'))  # seconds between status polls
+# 5 s (12 req/min) still hit SmartThings' rate limit every few minutes; 10 s did not
+POLL_INTERVAL = int(os.getenv('SMARTTHINGS_POLL_INTERVAL', '10'))  # seconds between status polls
 BACKOFF_START = 30         # first wait after an error
 BACKOFF_MAX = 600          # never wait longer than 10 minutes
 REQUEST_TIMEOUT = 15
