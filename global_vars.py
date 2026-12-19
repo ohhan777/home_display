@@ -2,18 +2,21 @@
 """Global variables module with thread-safe access"""
 import threading
 import logging
+from logging.handlers import RotatingFileHandler
 
 # Thread safety lock
 _lock = threading.RLock()
 
-# Logging setup
+# Logging setup: size-capped file (5 MB x 3) so the SD card never fills up.
+# stdout goes to the systemd journal, so only warnings and errors are sent there.
+_file_handler = RotatingFileHandler('/home/pi/home_display/home_display.log',
+                                    maxBytes=5 * 1024 * 1024, backupCount=3)
+_stream_handler = logging.StreamHandler()
+_stream_handler.setLevel(logging.WARNING)
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s [%(levelname)s] %(name)s: %(message)s',
-    handlers=[
-        logging.FileHandler('/home/pi/home_display/home_display.log'),
-        logging.StreamHandler()
-    ]
+    handlers=[_file_handler, _stream_handler]
 )
 
 logger = logging.getLogger('home_display')

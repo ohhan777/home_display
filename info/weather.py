@@ -16,7 +16,7 @@ logger = logging.getLogger('home_display.weather')
 
 class Weather(threading.Thread):
     def __init__(self):
-        threading.Thread.__init__(self)
+        threading.Thread.__init__(self, daemon=True)
         self.service_key = os.getenv('KMA_API_KEY')
         if not self.service_key:
             logger.error('KMA_API_KEY not found in environment variables')
@@ -27,38 +27,38 @@ class Weather(threading.Thread):
             'VVV': 0.0, 'PTY': 0, 'LGT': 0, 'VEC': 0, 'WSD': 0.0,
             'is_valid': False
         }
-        self.max_conn_trials = 15
         
         # Get grid coordinates from env
         self.nx = int(os.getenv('WEATHER_GRID_NX', '67'))
         self.ny = int(os.getenv('WEATHER_GRID_NY', '101'))
         
-        self.count = 0
-        self.interval = 300  # Update every 5 minutes
+        self.interval = 300      # update every 5 minutes
+        self.backoff_start = 60  # after a failure retry in 1, 2, 4, 8 ... minutes
+        self.backoff_max = 1800  # at most every 30 minutes
+        self.stale_after = 3 * 3600  # show '-' if the last good value is older than this
+        self.last_success = 0.0
         global_vars.weather_val = self.val
 
     def run(self):
         logger.info('Weather thread started')
+        backoff = 0
         while global_vars.is_thread_continued:
-            if not self.val['is_valid'] or self.count % self.interval == 0:
-                if global_vars.weather_conn_trials < self.max_conn_trials:
-                    self.val = self.update_short_term_weather(self)
-                elif global_vars.weather_conn_trials == self.max_conn_trials:
-                    logger.warning('Weather: Max connection trials reached, waiting for next reset')
-                    global_vars.weather_conn_trials += 1
+            ok = self.update_short_term_weather(self)
+            if ok:
+                self.last_success = time.time()
+                backoff = 0
+                wait = self.interval
+                global_vars.weather_val_lgt = self.val['LGT']
+            else:
+                backoff = min(self.backoff_max, backoff * 2 if backoff else self.backoff_start)
+                wait = backoff
+            # keep showing the last good temperature through short outages
+            self.val['is_valid'] = (time.time() - self.last_success) < self.stale_after
+            global_vars.weather_val = self.val
+            end = time.time() + wait
+            while global_vars.is_thread_continued and time.time() < end:
+                time.sleep(1.0)
 
-                if self.val["is_valid"]:
-                    logger.debug('Weather data updated successfully')
-                    global_vars.weather_conn_trials = 0
-                    global_vars.weather_val = self.val
-                    global_vars.weather_val_lgt = self.val['LGT']
-                else:
-                    global_vars.is_weather_valid = False
-                    global_vars.weather_conn_trials += 1
-                    
-            self.count += 1
-            time.sleep(1.0)
-        
         logger.info('Weather thread stopped')
 
     @staticmethod
@@ -114,7 +114,7 @@ class Weather(threading.Thread):
                             param.val[key] = int(float(item["fcstValue"]))
                             break
                 elif key == 'is_valid':
-                    param.val[key] = True
+                    continue
                 else:  # Status values
                     for item in response0["response"]["body"]["items"]["item"]:
                         if item["category"] == key:
@@ -123,17 +123,14 @@ class Weather(threading.Thread):
             
             logger.info(f'Weather updated: Temp={param.val["T1H"]}°C, '
                        f'Humidity={param.val["REH"]}%, Sky={param.val["SKY"]}')
-            return param.val
+            return True
 
         except urllib.error.URLError as e:
             logger.error(f'Network error fetching weather: {e}')
-            param.val['is_valid'] = False
-            return param.val
+            return False
         except json.JSONDecodeError as e:
             logger.error(f'JSON decode error in weather response: {e}')
-            param.val['is_valid'] = False
-            return param.val
+            return False
         except Exception as e:
             logger.error(f'Failed to get short-term weather: {e}')
-            param.val['is_valid'] = False
-            return param.val
+            return False
