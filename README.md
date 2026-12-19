@@ -1,15 +1,14 @@
 # Home Display - 라즈베리파이 스마트 디지털 시계
 
-SmartThings 동작 센서, 날씨 데이터, 미세먼지 정보가 통합된 라즈베리파이 스마트 디지털 시계입니다.
+SmartThings 동작 센서와 기상청 날씨 데이터를 연동한 라즈베리파이 스마트 디지털 시계입니다.
 
 ## 주요 기능
 
-- 🕐 다양한 시계 디스플레이 스타일 (Original, Neo, Rain, Graphic)
-- 🏠 SmartThings 동작 센서 연동으로 자동 화면 켜기/끄기
-- 🌤️ 기상청 실시간 날씨 정보
-- 💨 미세먼지(PM10, PM2.5) 모니터링
+- 🕐 Graphic 시계 (낮/밤 배경을 매 정각 무작위로 교체; Original/Neo/Rain 스타일 코드도 포함)
+- 🏠 SmartThings 동작 센서 연동으로 자동 화면 켜기/끄기 (화면 보호), 터치로 깨우기
+- 🌡️ 실내 온도(SmartThings 센서) / 실외 온도(기상청 초단기실황)
 - 🌅 일출/일몰 시간 기반 낮/밤 테마 자동 전환
-- 📊 디버깅을 위한 상세 로깅
+- 📊 크기 제한 로그 (5 MB × 3개 순환)
 - 🔒 환경 변수를 통한 안전한 인증 정보 관리
 
 ## 필요 사항
@@ -132,9 +131,17 @@ sudo systemctl disable home-display.service
 
 ### 동작 센서 타임아웃
 
-동작이 감지되지 않을 때 화면이 꺼지는 시간:
+동작이 감지되지 않을 때 화면이 꺼지는 시간 (`MOTION_TIMEOUT_*`):
 - 근무 시간: 900초 (15분)
 - 기타 시간: 600초 (10분)
+
+"꺼짐"은 백라이트를 어둡게 하고 검은 화면을 띄우는 방식이라 터치로 다시 깨울 수 있습니다.
+SmartThings 응답이 잠깐 끊겨도 화면 상태는 유지되며, 15분 이상 응답이 없으면 안전하게 화면을 켜 둡니다.
+
+### SmartThings 조회 간격
+
+`SMARTTHINGS_POLL_INTERVAL` (기본 5초). 센서 기기는 시작 시 한 번만 찾고 이후에는 상태만 조회합니다.
+요청 제한(429)이나 오류가 나면 30초부터 최대 10분까지 간격을 늘려 재시도합니다.
 
 ## 파일 구조
 
@@ -154,8 +161,8 @@ home_display/
 └── info/
     ├── smartthings.py      # SmartThings 연동
     ├── weather.py          # 날씨 데이터
-    ├── weather_forecast.py # 날씨 예보
-    ├── air_dust.py         # 미세먼지 데이터
+    ├── weather_forecast.py # 날씨 예보 (현재 화면에 미사용, 실행 안 함)
+    ├── air_dust.py         # 미세먼지 데이터 (현재 화면에 미사용, 실행 안 함)
     └── sun_moon.py         # 일출/일몰 계산
 ```
 
@@ -190,6 +197,8 @@ xset s noblank
 ```bash
 tail -f /home/pi/home_display/home_display.log
 ```
+5 MB마다 `home_display.log.1`~`.3`으로 넘어가며 오래된 것은 지워집니다.
+systemd 저널에는 경고/오류만 기록됩니다.
 
 ### systemd 서비스 로그
 ```bash

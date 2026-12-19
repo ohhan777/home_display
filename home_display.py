@@ -1,31 +1,31 @@
 import os
 os.nice(17)
-from info import air_dust, weather, weather_forecast, sun_moon, smartthings
+import logging
+import global_vars  # sets up logging first
+from info import weather, sun_moon, smartthings
 import gui_main
 
-if __name__ == '__main__':
-    # indoor_sensor_th = indoor_sensor_ble.IndoorSensorBle()
-    smartthings_th = smartthings.Smartthings()
-    air_dust_th = air_dust.AirDust()
-    weather_th = weather.Weather()
-    weather_forecast_th = weather_forecast.WeatherForecast()
-    sun_moon_th = sun_moon.SunMoon()
+# Only the data the clock shows is fetched: SmartThings (motion + indoor temp),
+# KMA ultra-short-term observation (outdoor temp) and sun times (day/night background).
+# info/air_dust.py and info/weather_forecast.py are kept but not started, since
+# nothing on screen uses them.
 
-    # indoor_sensor_th.start()
-    smartthings_th.start()
-    air_dust_th.start()
-    weather_th.start()
-    weather_forecast_th.start()
-    sun_moon_th.start()
+if __name__ == '__main__':
+    logger = logging.getLogger('home_display')
+    logger.info('Home display starting')
+
+    threads = [
+        smartthings.Smartthings(),
+        weather.Weather(),
+        sun_moon.SunMoon(),
+    ]
+    for th in threads:
+        th.start()  # daemon threads: they never keep the process alive on exit
 
     gui = gui_main.GuiMain()
     gui.Go()
 
-    # indoor_sensor_th.join()
-    smartthings_th.join()
-    air_dust_th.join()
-    weather_th.join()
-    weather_forecast_th.join()
-    sun_moon_th.join()
-
-    print('Exit')
+    global_vars.is_thread_continued = False
+    for th in threads:
+        th.join(timeout=3)
+    logger.info('Exit')

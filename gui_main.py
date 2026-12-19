@@ -5,8 +5,28 @@ import global_vars
 import os
 import subprocess
 import logging
+from dotenv import load_dotenv
+
+load_dotenv('/home/pi/home_display/.env')
 
 logger = logging.getLogger('home_display.gui')
+
+
+def _env_int(name, default):
+    try:
+        return int(os.getenv(name, default))
+    except ValueError:
+        return default
+
+
+# Screen schedule (hours) and motion timeouts, from .env (defaults = previous hard-coded values)
+WEEKDAY_MORNING = (_env_int('SCREEN_ON_TIME_WEEKDAY_MORNING_START', 6), _env_int('SCREEN_ON_TIME_WEEKDAY_MORNING_END', 10))
+WEEKDAY_EVENING = (_env_int('SCREEN_ON_TIME_WEEKDAY_EVENING_START', 16), _env_int('SCREEN_ON_TIME_WEEKDAY_EVENING_END', 24))
+WEEKEND = (_env_int('SCREEN_ON_TIME_WEEKEND_START', 6), _env_int('SCREEN_ON_TIME_WEEKEND_END', 24))
+MOTION_TIMEOUT_WORKING = _env_int('MOTION_TIMEOUT_WORKING_HOURS', 900)
+MOTION_TIMEOUT_OTHER = _env_int('MOTION_TIMEOUT_OTHER_HOURS', 600)
+# If SmartThings has not answered for this long, keep the screen on (fail-safe)
+SENSOR_STALE_SECONDS = 900
 
 BRIGHTNESS_PATH = '/sys/class/backlight/rpi_backlight/brightness'
 BRIGHTNESS_ON = 255
@@ -51,11 +71,14 @@ class GuiMain(Tk):
     curr_tm = time.localtime(time.time())
     last_display_check = 0
     display_check_interval = 1.0
+    last_touch_time = 0.0
+    sensor_stale = False
 
     def __init__(self, *args, **kwargs):
         Tk.__init__(self, *args, **kwargs)
         self.attributes('-fullscreen', True)
         self.title("Home Display App")
+        self.start_time = time.time()
         self.w, self.h = self.winfo_screenwidth(), self.winfo_screenheight()
         self.geometry("%dx%d+0+0" % (self.w, self.h))
         self.focus_set()
@@ -89,6 +112,8 @@ class GuiMain(Tk):
     def _on_touch_wake(self, event):
         """Handle touch on blank screen to wake display"""
         logger.info(f'Touch on blank screen at ({event.x}, {event.y})')
+        # count the touch as activity, otherwise the next check turns the screen off again
+        self.last_touch_time = time.time()
         if not global_vars.screen_on:
             if set_display_power(True):
                 global_vars.screen_on = True
@@ -108,58 +133,43 @@ class GuiMain(Tk):
         self.mainloop()
 
     def Update(self):
-        self.curr_tm = time.localtime(time.time())
-        current_time = time.time()
+        try:
+            self.curr_tm = time.localtime(time.time())
+            current_time = time.time()
 
-        if current_time - self.last_display_check >= self.display_check_interval:
-            self.last_display_check = current_time
-            self.check_display_state()
+            if current_time - self.last_display_check >= self.display_check_interval:
+                self.last_display_check = current_time
+                self.check_display_state()
 
-        # Reset connection trials hourly
-        if self.curr_tm.tm_min == 0 and self.curr_tm.tm_sec == 0:
-            global_vars.weather_conn_trials = 0
-            global_vars.weather_forecast_conn_trials = 0
-            global_vars.ble_conn_trials = 0
-            global_vars.air_dust_conn_trials = 0
-            global_vars.living_idx_conn_trials = 0
-
-        # Update clock data always (even when screen off)
-        clock_name = 'GraphicClock'
-        self.UpdateFrame(clock_name)
-
-        # Only show clock if screen is on
-        if global_vars.screen_on:
-            self.ShowFrame(clock_name)
-
-        curr_t = time.time()
-        delay = (1 - curr_t + int(curr_t)) * 1000
-        return self.after(int(delay) + 1, self.Update)
+            # Update clock data always (even when screen off)
+            self.UpdateFrame('GraphicClock')
+        except Exception:
+            # never let one bad tick stop the clock: the next one is scheduled below
+            logger.exception('Error during screen update')
+        finally:
+            curr_t = time.time()
+            delay = (1 - curr_t + int(curr_t)) * 1000
+            self.after(int(delay) + 1, self.Update)
 
     def check_display_state(self):
-        working_hour = self.is_working_hour()
-        delta_seconds = 900 if working_hour else 600
+        now = time.time()
+        delta_seconds = MOTION_TIMEOUT_WORKING if self.is_working_hour() else MOTION_TIMEOUT_OTHER
+        st = global_vars.smartthings_val
 
-        if not global_vars.smartthings_val.get('is_valid', False):
-            logger.warning('SmartThings data not valid, keeping display on')
-            if not global_vars.screen_on:
-                if set_display_power(True):
-                    global_vars.screen_on = True
-                    self.ShowFrame("GraphicClock")
-            return
+        # A short SmartThings outage keeps the current state (last_motion_time is kept).
+        # Only if the sensor has been silent for a long time, fail safe and keep the screen on.
+        last_ok = max(st.get('last_update_time', 0) or 0, self.start_time)
+        stale = now - last_ok > SENSOR_STALE_SECONDS
+        if stale != self.sensor_stale:
+            self.sensor_stale = stale
+            if stale:
+                logger.warning('No SmartThings data for %d min, keeping display on', SENSOR_STALE_SECONDS // 60)
+            else:
+                logger.info('SmartThings data available again')
 
-        last_motion = global_vars.smartthings_val.get('last_motion_time', 0)
-
-        if last_motion == 0 or last_motion is None:
-            logger.warning('No valid last_motion_time, treating as recent motion')
-            time_since_motion = 0
-        else:
-            time_since_motion = time.time() - last_motion
-
-        should_be_off = time_since_motion > delta_seconds
-
-        if int(time.time()) % 60 == 0:
-            logger.info(f'Motion status: last={time_since_motion:.0f}s ago, '
-                       f'threshold={delta_seconds}s, screen={"ON" if global_vars.screen_on else "OFF"}')
+        last_activity = max(st.get('last_motion_time', 0) or 0, self.last_touch_time)
+        time_since_motion = now - last_activity if last_activity else 0
+        should_be_off = not stale and time_since_motion > delta_seconds
 
         # Turn off: dim backlight + show black screen
         if global_vars.screen_on and should_be_off:
@@ -176,15 +186,12 @@ class GuiMain(Tk):
                 self.ShowFrame("GraphicClock")
 
     def is_working_hour(self) -> bool:
+        h = self.curr_tm.tm_hour
         if self.curr_tm.tm_wday < 5:
-            if 6 <= self.curr_tm.tm_hour <= 10:
-                return True
-            elif 16 <= self.curr_tm.tm_hour < 24:
-                return True
-        else:
-            if 6 <= self.curr_tm.tm_hour < 24:
-                return True
-        return False
+            # morning end is inclusive (6..10 means until 10:59), as before
+            return (WEEKDAY_MORNING[0] <= h <= WEEKDAY_MORNING[1]
+                    or WEEKDAY_EVENING[0] <= h < WEEKDAY_EVENING[1])
+        return WEEKEND[0] <= h < WEEKEND[1]
 
     @staticmethod
     def Destroy(self):

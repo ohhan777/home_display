@@ -2,9 +2,9 @@ import threading
 import time
 import logging
 import os
+import asyncio
 from dotenv import load_dotenv
 import aiohttp
-import asyncio
 import pysmartthings
 import global_vars
 
@@ -13,91 +13,113 @@ load_dotenv('/home/pi/home_display/.env')
 
 logger = logging.getLogger('home_display.smartthings')
 
+DEVICE_LABEL = 'Motion Sensor'
+POLL_INTERVAL = int(os.getenv('SMARTTHINGS_POLL_INTERVAL', '5'))  # seconds between status polls
+BACKOFF_START = 30         # first wait after an error
+BACKOFF_MAX = 600          # never wait longer than 10 minutes
+REQUEST_TIMEOUT = 15
+
 
 class Smartthings(threading.Thread):
+    """Polls the SmartThings motion sensor.
+
+    The device is looked up once; after that every poll is a single
+    device-status request over one long-lived HTTP session. On errors
+    (429 rate limit, 401, network) the wait doubles up to BACKOFF_MAX
+    instead of retrying every second, so a rate limit clears by itself.
+    """
+
     def __init__(self):
-        threading.Thread.__init__(self)
+        threading.Thread.__init__(self, daemon=True)
         self.token = os.getenv('SMARTTHINGS_TOKEN')
         if not self.token:
             logger.error('SMARTTHINGS_TOKEN not found in environment variables')
             raise ValueError('SMARTTHINGS_TOKEN is required')
-        
-        self.device = None
+
         self.val = {
             'is_valid': False,
             'is_motion_detected': False,
             'living_room_temp': 0.0,
-            'last_motion_time': time.time()  # Initialize to current time
+            'last_motion_time': time.time(),  # treat startup as recent motion
+            'last_update_time': 0.0,          # last successful poll
         }
         global_vars.smartthings_val = self.val
-        self.count = 0
-        self.interval = 5
-        self.consecutive_failures = 0
-        self.max_failures = 10
-
-    async def get_device(self):
-        """Get SmartThings motion sensor device"""
-        try:
-            async with aiohttp.ClientSession() as session:
-                api = pysmartthings.SmartThings(session, self.token)
-                devices = await api.devices()
-                for i, item in enumerate(devices):
-                    logger.debug(f'Found device: {item.label}')
-                    if item.label == 'Motion Sensor':
-                        device = devices[i]
-                        await device.status.refresh()
-                        return device
-                logger.error('Motion Sensor device not found')
-                return None
-        except Exception as e:
-            logger.error(f'Error getting device list: {e}')
-            return None
 
     def run(self):
         logger.info('SmartThings thread started')
-        while global_vars.is_thread_continued:
-            if not self.val['is_valid'] or self.count % self.interval == 0:
-                self.update_smartthings_info(self)
-                
-                if self.val["is_valid"]:
-                    global_vars.smartthings_val = self.val
-                    self.consecutive_failures = 0
-                else:
-                    self.consecutive_failures += 1
-                    if self.consecutive_failures >= self.max_failures:
-                        logger.error(f'SmartThings connection failed {self.max_failures} times consecutively')
-            
-            self.count += 1
-            time.sleep(1.0)
-        
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_until_complete(self._main())
+        finally:
+            loop.close()
         logger.info('SmartThings thread stopped')
 
+    async def _main(self):
+        backoff = 0
+        failures = 0
+        device = None
+        timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            api = pysmartthings.SmartThings(session, self.token)
+            while global_vars.is_thread_continued:
+                try:
+                    if device is None:
+                        device = await self._find_device(api)
+                    await device.status.refresh()
+                    self._apply(device)
+                    if failures:
+                        logger.info('SmartThings recovered after %d failed attempt(s)', failures)
+                    failures, backoff = 0, 0
+                    wait = POLL_INTERVAL
+                except Exception as e:
+                    failures += 1
+                    self.val['is_valid'] = False
+                    status = getattr(e, 'status', None)
+                    if status == 404:
+                        device = None  # device removed/re-added: look it up again
+                    backoff = min(BACKOFF_MAX, backoff * 2 if backoff else BACKOFF_START)
+                    retry_after = self._retry_after(e)
+                    wait = max(backoff, retry_after)
+                    # Log the first failure and then only occasionally, not every attempt
+                    if failures == 1 or failures % 10 == 0:
+                        logger.error('SmartThings poll failed (%s, attempt %d), retrying in %ds: %s',
+                                     status or type(e).__name__, failures, wait, str(e)[:200])
+                await self._sleep(wait)
+
     @staticmethod
-    def update_smartthings_info(param):
-        """Update SmartThings sensor information"""
+    async def _find_device(api):
+        devices = await api.devices()
+        for item in devices:
+            if item.label == DEVICE_LABEL:
+                logger.info('Using SmartThings device "%s" (%s)', item.label, item.device_id)
+                return item
+        raise LookupError('device "%s" not found' % DEVICE_LABEL)
+
+    def _apply(self, device):
+        motion = bool(device.status.motion)
+        self.val['is_motion_detected'] = motion
+        if motion:
+            if time.time() - self.val['last_motion_time'] > 60:
+                logger.info('Motion detected')
+            self.val['last_motion_time'] = time.time()
+        temp = device.status.temperature
+        if temp is not None:
+            self.val['living_room_temp'] = temp
+        self.val['last_update_time'] = time.time()
+        self.val['is_valid'] = True
+
+    @staticmethod
+    def _retry_after(e):
+        headers = getattr(e, 'headers', None) or {}
         try:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            device = loop.run_until_complete(param.get_device())
-            loop.close()
-            
-            if device is None:
-                raise Exception('Device not available')
-            
-            param.val['is_motion_detected'] = device.status.motion
-            if device.status.motion:
-                param.val['last_motion_time'] = time.time()
-                logger.info('Motion detected!')
-            
-            param.val['living_room_temp'] = device.status.temperature
-            param.val['is_valid'] = True
-            
-            logger.debug(f'SmartThings update: motion={device.status.motion}, '
-                        f'temp={device.status.temperature}°C')
-            return param.val
-            
-        except Exception as e:
-            logger.error(f"Failed to get SmartThings info: {e}")
-            param.val["is_valid"] = False
-            # Keep last_motion_time to prevent display issues
-            return param.val
+            return int(headers.get('Retry-After', 0))
+        except (TypeError, ValueError):
+            return 0
+
+    @staticmethod
+    async def _sleep(seconds):
+        # sleep in short steps so the thread notices shutdown quickly
+        end = time.time() + seconds
+        while global_vars.is_thread_continued and time.time() < end:
+            await asyncio.sleep(min(1.0, end - time.time()))

@@ -2,7 +2,15 @@ from tkinter import *
 import time
 import global_vars
 import os
+import math
 import random
+
+INDOOR_STALE_SECONDS = 900  # show '-' only if SmartThings has been silent this long
+
+
+def round_half_up(x):
+    # int(x + 0.5) is wrong below zero (-3.4 -> -2); floor(x + 0.5) is right for both signs
+    return int(math.floor(x + 0.5))
 
 
 
@@ -209,7 +217,10 @@ class GraphicClock(Frame):
             self.bg_img_night_list.append(bg_img_night)
 
         self.bg_img = self.bg_img_day_list[0]
+        self.bg_idx = -1
+        self.bg_hour = -1   # hour the current background was picked in
         self.day_time = False
+        self.shown = {}     # last value pushed to each canvas item
 
         self.bg_img_label = self.canvas.create_image(0, 0, anchor=NW)
         self.time_label = self.canvas.create_text((self.w/2-40, self.h/2+15), font=("SeoulNamsan", 180), fill='white')
@@ -226,26 +237,16 @@ class GraphicClock(Frame):
         sec_text = '{:02d}'.format(curr_tm.tm_sec)
         am_pm_text = '오전' if curr_tm.tm_hour < 12 else '오후'
         date_text = '{}월 {}일 {}요일'.format(curr_tm.tm_mon, curr_tm.tm_mday, self.wday_abb[curr_tm.tm_wday])
-        temp_text = ''
-        if global_vars.smartthings_val['is_valid']:
-            temp_text = '%s\N{DEGREE SIGN} | ' % int(global_vars.smartthings_val['living_room_temp'] + 0.5)
+        st = global_vars.smartthings_val
+        if curr_t - (st.get('last_update_time', 0) or 0) < INDOOR_STALE_SECONDS:
+            temp_text = '%s\N{DEGREE SIGN} | ' % round_half_up(st['living_room_temp'])
         else:
             temp_text = '- \N{DEGREE SIGN} | '
         if global_vars.weather_val['is_valid']:
-            temp_text += '%s\N{DEGREE SIGN}' % int(global_vars.weather_val['T1H'] + 0.5)
+            temp_text += '%s\N{DEGREE SIGN}' % round_half_up(global_vars.weather_val['T1H'])
         else:
             temp_text += '- \N{DEGREE SIGN}'
-        sunrise_tm = time.localtime(time.mktime(global_vars.sunrise_datetime.timetuple()))
-        sunset_tm = time.localtime(time.mktime(global_vars.sunset_datetime.timetuple()))
-
-        day_time = False
-        if sunrise_tm.tm_hour <= curr_tm.tm_hour <= sunset_tm.tm_hour:
-            if sunrise_tm.tm_hour == curr_tm.tm_hour and sunrise_tm.tm_min > curr_tm.tm_min:
-                day_time = False
-            elif sunset_tm.tm_hour == curr_tm.tm_hour and sunset_tm.tm_min < curr_tm.tm_min:
-                day_time = False
-            else:
-                day_time = True
+        day_time = self.is_day_time(curr_tm)
 
         if self.day_time != day_time:
             self.day_time = day_time
@@ -253,21 +254,40 @@ class GraphicClock(Frame):
         else:
             change_bg_img = False
 
-
-        if self.no_bg_img or change_bg_img or (curr_tm.tm_min == 0 and curr_tm.tm_sec == 0):
-            i = random.randint(0, 4)
+        # new background on day/night change and once every hour
+        # (tracks the hour, so a skipped second at hh:00:00 can't miss the change)
+        if self.no_bg_img or change_bg_img or curr_tm.tm_hour != self.bg_hour:
+            choices = [i for i in range(5) if i != self.bg_idx] if not change_bg_img else list(range(5))
+            self.bg_idx = random.choice(choices)
             if day_time:
-                self.bg_img = self.bg_img_day_list[i]
+                self.bg_img = self.bg_img_day_list[self.bg_idx]
             else:
-                self.bg_img = self.bg_img_night_list[i]
+                self.bg_img = self.bg_img_night_list[self.bg_idx]
+            self.bg_hour = curr_tm.tm_hour
             self.no_bg_img = False
+            self.canvas.itemconfigure(self.bg_img_label, image=self.bg_img)
 
-        self.canvas.itemconfigure(self.bg_img_label, image=self.bg_img)
-        self.canvas.itemconfigure(self.time_label, text=time_text)
-        self.canvas.itemconfigure(self.sec_label, text=sec_text)
-        self.canvas.itemconfigure(self.am_pm_label, text=am_pm_text)
-        self.canvas.itemconfigure(self.date_label, text=date_text)
-        self.canvas.itemconfigure(self.temp_label, text=temp_text)
+        self._set_text(self.time_label, time_text)
+        self._set_text(self.sec_label, sec_text)
+        self._set_text(self.am_pm_label, am_pm_text)
+        self._set_text(self.date_label, date_text)
+        self._set_text(self.temp_label, temp_text)
+
+    def _set_text(self, item, text):
+        # only touch the canvas when the text actually changed
+        if self.shown.get(item) != text:
+            self.shown[item] = text
+            self.canvas.itemconfigure(item, text=text)
+
+    @staticmethod
+    def is_day_time(curr_tm):
+        sunrise, sunset = global_vars.sunrise_datetime, global_vars.sunset_datetime
+        if sunrise is None or sunset is None:
+            return 6 <= curr_tm.tm_hour < 18  # until the first sun calculation is ready
+        now_min = curr_tm.tm_hour * 60 + curr_tm.tm_min
+        rise_min = sunrise.hour * 60 + sunrise.minute
+        set_min = sunset.hour * 60 + sunset.minute
+        return rise_min <= now_min <= set_min
 
         # motion_text = '%s' % int(time.time() - global_vars.smartthings_val['last_motion_time'])
         # self.canvas.itemconfigure(self.motion_label, text=motion_text)
